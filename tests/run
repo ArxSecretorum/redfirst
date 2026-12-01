@@ -26,6 +26,20 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/rf-tests.XXXXXX") || exit 3
 # /tmp on the target machine does not inspire trust.
 trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 
+# The due fixtures are dated relative to this day. Only their subprocesses
+# see the test clock, so the suite's run history still uses the system date.
+mkdir "$WORK/due-clock" || exit 3
+cat > "$WORK/due-clock/date" <<'EOF' || exit 3
+#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = '+%Y-%m-%d' ]; then
+    printf '%s\n' '2026-08-17'
+else
+    printf '%s\n' 'test clock: expected date +%Y-%m-%d' >&2
+    exit 1
+fi
+EOF
+chmod +x "$WORK/due-clock/date" || exit 3
+
 # Shells under test. dash is the target platform's /bin/sh; a bug invisible in
 # bash killed `due` on every August date before this file existed.
 if [ -n "${SHELLS:-}" ]; then
@@ -142,7 +156,13 @@ run_one() {
             ( cd "$box" && RF="$TOOL" INSTALL="$ROOT/install.sh" RFROOT="$ROOT" \
               "$_sh" -c "${_cmd#@sh }" ) >"$_o" 2>"$_e" ;;
         *)
-            ( cd "$box" && eval "$_sh \"\$TOOL\" $_cmd" ) >"$_o" 2>"$_e" ;;
+            (
+                cd "$box" || exit 1
+                case "$_cmd" in
+                    due|due\ *) export PATH="$WORK/due-clock:$PATH" ;;
+                esac
+                eval "$_sh \"\$TOOL\" $_cmd"
+            ) >"$_o" 2>"$_e" ;;
     esac
     rc=$?
 
@@ -409,7 +429,8 @@ single:wired-dead-*
 quiet:due-quiet-*
 strings:wired-strings-js
 imports:wired-module-*
-redgreen:redgreen-green-needs-red'
+redgreen:redgreen-green-needs-red
+strict-argv:redgreen-strict-argv-before-run'
 
 break_count() {
     _bn=0

@@ -2,11 +2,14 @@
 # id ~ напр ~ код ~ подстрока ~ стенд ~ команда ~ происхождение
 #
 # Направление: red — инструмент обязан поднять тревогу; green — обязан молчать.
+# tests/run запускает `due` в этих стендах с датой 2026-08-17.
 
 due-never              ~ red   ~ 1 ~ NEVER been checked           ~ reg:Ключ | never | 90            ~ due          ~ 2026-08-16: never обязан считаться просрочкой
 due-never-capital      ~ red   ~ 1 ~ NEVER been checked           ~ reg:Ключ | Never | 90            ~ due          ~ 2026-08-16: Never с большой буквы проходил мимо
 due-overdue            ~ red   ~ 1 ~ days ago         ~ reg:Ключ | 2020-01-01 | 30       ~ due          ~ 2026-08-16: просрочка по периоду
 due-in-time            ~ green ~ 0 ~ within their period  ~ reg:Ключ | 2026-08-17 | 30       ~ due          ~ 2026-08-16: свежая дата не должна тревожить
+due-last-day-in-time   ~ green ~ 0 ~ out:within their period ~ reg:Ключ | 2026-07-18 | 30    ~ due          ~ 2026-12-01: ровно 30 дней — последний день в пределах срока
+due-first-day-overdue  ~ red   ~ 1 ~ err:checked 31 days ago, the limit is 30 ~ reg:Ключ | 2026-07-17 | 30 ~ due --quiet ~ 2026-12-01: на 31-й день хук предупреждает в stderr
 due-bad-date           ~ red   ~ 1 ~ not parsed      ~ reg:Ключ | 30 дней | 30          ~ due          ~ 2026-08-16: неразобранная дата = просрочка, не норма
 due-impossible-date    ~ red   ~ 1 ~ not parsed      ~ reg:Ключ | 2026-02-30 | 30       ~ due          ~ 2026-08-16: 30 февраля принималось как валидное
 due-future-date        ~ red   ~ 1 ~ is in the future         ~ reg:Ключ | 2099-01-01 | 30       ~ due          ~ 2026-08-16: опечатка в годе объявляла актив вечно свежим

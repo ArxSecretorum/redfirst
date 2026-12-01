@@ -35,15 +35,19 @@ Before the word "done", show how it **fails** on a deliberately broken input
 named by the owner. Red first, then green. Green on its own proves nothing: the
 tests were written by the same author as the code.
 
-This rule is no longer on anyone's conscience - it is checked:
+Agree with the owner on the input and the expected failure before editing.
+For example, the project's check should report a missing warning with exit 1:
 
-    redfirst red   "<what you are checking>" -- <command>
-    redfirst green "<the same wording>"      -- <the same command>
+    redfirst red "the hook reaches the human" --strict \
+      --expect-exit 1 --expect-text "hook printed nothing" -- sh run-the-hook.sh
+    # After the fix, use the same directory, check and input:
+    redfirst green "the hook reaches the human" --strict -- sh run-the-hook.sh
+    redfirst log
 
-`red` runs the command itself and refuses to record anything if it passes.
-`green` refuses if no red with the same wording is in the journal. The owner
-reads the result with `redfirst log`: what was declared broken, on what date,
-and whether it ever reached green.
+Strict red requires both the expected exit status and the literal output
+fragment. Strict green checks the directory and each argument before running
+the command. The owner uses the log to see the expected failure, the recorded
+exit codes and the Git state at both launches.
 
 Before treating a new module as existing:
 
