@@ -209,6 +209,22 @@ You cannot declare something red that passes — there is nothing to record. You
 cannot close something green that never had a red: green on its own proves
 nothing, the tests were written by the same author as the code.
 
+For acceptance, agree on a scenario and its expected failure before editing.
+Here a project check reports a missing restore warning with exit status 1:
+
+    redfirst red "the hook reaches the human" --strict \
+      --expect-exit 1 --expect-text "hook printed nothing" -- sh run-the-hook.sh
+    # After the fix, from the same directory and with the same check and input:
+    redfirst green "the hook reaches the human" --strict -- sh run-the-hook.sh
+
+Strict red records the check when its exit status and literal output fragment
+both match. Strict green compares the working directory and each argument before
+running the command. It records green on exit 0, returns 1 if the expected
+failure persists, and returns 2 when it cannot confirm the transition.
+For a strict record, the log shows the working directory, expected exit and
+observed failure fragment alongside the command and its Git state at launch.
+Legacy records are marked "command not compared" in the log.
+
 `redfirst log` shows the journal: what was declared broken, on what date, at
 which commit, by which command, and whether it reached green. Exit code 1 while
 any red is still open. It is the one artefact that accumulates, and the one a
@@ -298,6 +314,10 @@ how a confident finding about "26 ownerless threads" appears when there are ten.
 Samples are taken from the start, the middle and the end deliberately: the first
 three lines would not have shown that mistake.
 
+If source discovery, reading or classification fails, `wired` and `samples`
+identify the failed stage and return exit 2. Their normal counts and verdicts
+require a complete scan of the selected source files.
+
 ### `counter` — searching for what is claimed absent
 
 <!-- redfirst-output: The claim of absence, as worded, is false -->
@@ -333,9 +353,9 @@ titled "where my secrets live" is a map in its own right.
 
 ## The regression suite
 
-<!-- redfirst-count: cases=170 checks=354 -->
+<!-- redfirst-count: cases=192 checks=398 -->
 ```sh
-sh tests/run              # 170 cases across dash and bash — 354 checks
+sh tests/run              # 192 cases across dash and bash — 398 checks
 sh tests/run --self-check # breaks the tool on purpose, demands the suite notices
 ```
 
@@ -352,10 +372,10 @@ mark a suite carrying such cases is red forever and stops telling the known from
 a new regression. The mark is loud — the exit code is never 0 while one is open,
 and a marked case that **passes** exits 2 and demands the mark be removed.
 
-<!-- redfirst-count: checks=354 -->
+<!-- redfirst-count: checks=398 -->
 A case whose precondition cannot be created on this machine does not count as
 passed: it lands in a **NOT CHECKED** bucket, is named in the report, and the
-word "clean" becomes unavailable. Out of 354 checks, six are skipped on Windows
+word "clean" becomes unavailable. Out of 398 checks, six are skipped on Windows
 — `chmod 000` silently does nothing there, and neither an unreadable file nor a
 symlink can be made — and two are skipped on Linux, which has no Windows shell
 emulation for a hook to survive. Neither machine alone runs them all, and each
@@ -365,8 +385,8 @@ Everything runs in two shells, and a divergence between them is its own failure
 class: the bashism `$((10#08))` was invisible under bash and killed `due` on
 every August date, and `/bin/sh` on Debian and Raspberry Pi OS is dash.
 
-<!-- redfirst-count: breaks=7 -->
-`--self-check` deliberately breaks the tool at seven points and requires the suite
+<!-- redfirst-count: breaks=8 -->
+`--self-check` deliberately breaks the tool at eight points and requires the suite
 to go red. A suite that cannot be shown failing proves nothing — the same "green
 proves nothing" this tool exists to fight, one level up.
 
