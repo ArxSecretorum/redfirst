@@ -28,7 +28,15 @@ SOURCES="$CONFIG_DIR/sources"
 MAX_SYMBOL=200          # guards the quadratic blowup on absurd input
 TMP=""
 
-cleanup() { [ -n "$TMP" ] && rm -rf "$TMP" 2>/dev/null; return 0; }
+cleanup() {
+    if [ -n "${_ledger_lock_held:-}" ]; then
+        _release_lock=$_ledger_lock_held
+        _ledger_lock_held=''
+        rmdir "$_release_lock" 2>/dev/null || true
+    fi
+    [ -n "$TMP" ] && rm -rf "$TMP" 2>/dev/null
+    return 0
+}
 trap cleanup EXIT INT TERM
 # PIPE and HUP are not in that list by default, and PIPE is not exotic: it
 # arrives every time the output is cut short — `redfirst counter … | head -1`,
@@ -114,7 +122,9 @@ source_patterns() {
     [ -f Cargo.toml ] && found="$found *.rs"
     [ -f go.mod ] && found="$found *.go"
     [ -f pom.xml ] || [ -f build.xml ] && found="$found *.java"
-    find . -maxdepth 1 \( -name '*.csproj' -o -name '*.sln' \) 2>/dev/null | grep -q . && found="$found *.cs"
+    _cs_markers=$(find . -maxdepth 1 \( -name '*.csproj' -o -name '*.sln' \) 2>> "${1:-/dev/null}") ||
+        printf 'find exited with status %s while looking for C# project markers\n' "$?" >> "${1:-/dev/null}"
+    [ -z "$_cs_markers" ] || found="$found *.cs"
     [ -f Gemfile ] && found="$found *.rb"
     [ -f composer.json ] && found="$found *.php"
     if [ -z "$(trim "$found")" ]; then
@@ -191,18 +201,20 @@ excluded_note() {
 list_sources() {
     [ -f "$TMP/files" ] && { cat "$TMP/files"; return; }
     : > "$TMP/files"; : > "$TMP/excluded"
+    : > "$TMP/walk.err"
     # Build directories are cut off during the walk, not after it. On a real
     # Android project the tree is 19169 files, 17669 of them under build/, and
     # every mask walked them again only for is_noise to throw it all away.
     # Exactly what is_noise already counts as noise is pruned: the list of
     # verdicts does not change, only the price of the walk.
-    source_patterns | while IFS= read -r pat; do
+    source_patterns "$TMP/walk.err" | while IFS= read -r pat; do
         [ -n "$pat" ] || continue
         find . -type d \( -name build -o -name .git -o -name .gradle \
                           -o -name node_modules -o -name vendor -o -name third_party \
                           -o -name dist -o -name out -o -name target -o -name obj \
                           -o -name __pycache__ -o -name .venv -o -name venv -o -name .tox \) \
-               -prune -o -type f -name "$pat" -print 2>/dev/null || true
+               -prune -o -type f -name "$pat" -print 2>> "$TMP/walk.err" ||
+            printf 'find exited with status %s for mask "%s"\n' "$?" "$pat" >> "$TMP/walk.err"
     done | sort -u | while IFS= read -r f; do
         if _user_excluded "$f"; then
             printf '%s\n' "$f" >> "$TMP/excluded"
@@ -236,8 +248,17 @@ scanned_root_note() {
     fi
 }
 
+scan_failed() {
+    warn "search incomplete while $1."
+    head -n 2 "$2" >&2
+    exit 2
+}
+
 file_list_or_die() {
     list_sources > "$TMP/list"
+    if [ "${1:-}" = checked ] && [ -s "$TMP/walk.err" ]; then
+        scan_failed 'discovering source files (find)' "$TMP/walk.err"
+    fi
     if [ ! -s "$TMP/list" ]; then
         printf 'redfirst: no file matched the source masks.\n'
         printf 'Masks detected:\n'
@@ -264,18 +285,27 @@ grep_sources() {
     re="$1"
     set --
     _gs=0
+    : > "$TMP/grep.err"
     while IFS= read -r f; do
         set -- "$@" "$f"
         _gs=$((_gs + 1))
         if [ "$_gs" -ge 200 ]; then
-            grep -En -- "$re" "$@" /dev/null 2>/dev/null || true
+            grep_source_batch "$re" "$@"
             set --; _gs=0
         fi
     done < "$TMP/list"
     if [ "$_gs" -gt 0 ]; then
-        grep -En -- "$re" "$@" /dev/null 2>/dev/null || true
+        grep_source_batch "$re" "$@"
     fi
-    return 0
+    [ ! -s "$TMP/grep.err" ]
+}
+
+grep_source_batch() {
+    grep -En -- "$@" /dev/null 2>> "$TMP/grep.err" || {
+        _grep_status=$?
+        # Status 1 is a complete search with no matches in this batch.
+        [ "$_grep_status" -le 1 ] || printf 'grep exited with status %s\n' "$_grep_status" >> "$TMP/grep.err"
+    }
 }
 
 # ── classification of a match ────────────────────────────────────────────────
@@ -480,11 +510,11 @@ cmd_wired() {
     symbol="$1"
     [ -n "$symbol" ] || die 'empty symbol name'
     [ "${#symbol}" -le "$MAX_SYMBOL" ] || die "name longer than $MAX_SYMBOL characters"
-    file_list_or_die
+    file_list_or_die checked
 
     esc=$(esc_ere "$symbol")
     re=$(bound "$esc")
-    grep_sources "$re" > "$TMP/hits" 2>/dev/null || true
+    grep_sources "$re" > "$TMP/hits" || scan_failed 'reading source files (grep)' "$TMP/grep.err"
     total=$(grep -c . < "$TMP/hits" || true)
 
     if [ "$total" = "0" ]; then
@@ -512,9 +542,13 @@ cmd_wired() {
     # written inside single quotes without escaping gymnastics. Regexes travel
     # the same way: awk -v processes escape sequences and would eat the
     # backslash that makes `auth.login` a literal dot.
+    # A mixed-encoding comment can warn on stderr even when awk succeeds.
     RF_SYM="$re" RF_IMP="$import_re" RF_NOSTRIP="$_rf_nostrip" \
     RF_DQ='"' RF_SQ=$(printf '\47') RF_BT='`' \
-    awk "$CLASSIFIER" "$@" > "$TMP/cls" 2>/dev/null || : > "$TMP/cls"
+    awk "$CLASSIFIER" "$@" > "$TMP/cls" 2> "$TMP/classify.err" || {
+        printf 'awk exited with status %s\n' "$?" >> "$TMP/classify.err"
+        scan_failed 'classifying matches (awk)' "$TMP/classify.err"
+    }
 
     # The unit is the FILE, not the hit. A declaration needs no recognising:
     # it is simply the one file the name occurs in.
@@ -644,7 +678,7 @@ cmd_wired() {
 cmd_samples() {
     [ $# -ge 1 ] || die 'usage: redfirst samples <pattern>'
     pattern="$1"
-    file_list_or_die
+    file_list_or_die checked
     # Validity is decided by grep's exit code, not by matching the wording of its
     # error message. 0.2.0 pattern-matched the text, missed it on this grep, and
     # reported a broken expression as "0 matches" with a clean exit -
@@ -654,7 +688,7 @@ cmd_samples() {
     rc=$?
     set -e
     [ "$rc" -gt 1 ] && die "not a valid regular expression: $pattern"
-    grep_sources "$pattern" > "$TMP/hits" 2>/dev/null || true
+    grep_sources "$pattern" > "$TMP/hits" || scan_failed 'reading source files (grep)' "$TMP/grep.err"
     count=$(grep -c . < "$TMP/hits" || true)
     printf 'redfirst samples "%s": %s matches\n' "$pattern" "$count"
     [ "$count" = "0" ] && exit 1
@@ -1018,26 +1052,60 @@ _code_at() {
     if [ -n "$_st" ]; then printf '%s+dirty' "$_h"; else printf '%s' "$_h"; fi
 }
 
-_ledger_append() {   # date, state, code, command, claim, commit
+_ledger_lock() {
     mkdir -p "$CONFIG_DIR"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" >> "$LEDGER"
+    lockdir="$CONFIG_DIR/.ledger-lock"
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir "$lockdir" 2>/dev/null || die "could not lock the check journal: $lockdir"
+    _ledger_lock_held=$lockdir
+}
+
+_ledger_append() {   # date, state, code, command, claim, commit[, strict fields]
+    if [ "$#" = 6 ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$LEDGER"
+    else
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$LEDGER"
+    fi
+}
+
+# Octal digits keep journal fields on one line. The encoded argument vector
+# includes a NUL after each argument, including empty ones.
+_ledger_encode() { od -An -v -to1 | tr -d '[:space:]'; }
+_ledger_decode() {
+    _escapes=$(printf '%s\n' "$1" | sed 's/[0-7][0-7][0-7]/\\0&/g')
+    printf '%b' "$_escapes"
+}
+
+_ledger_display_args() {
+    _sep=''
+    for _arg do
+        printf '%s[' "$_sep"
+        printf '%s' "$_arg" | tr '\011\012\015' '   '
+        printf ']'
+        _sep=' '
+    done
 }
 
 # Last recorded state for a claim; empty when the claim is unknown.
-# Six fields are read, not five: with five the last variable would swallow
-# "claim<TAB>commit" and the exact-wording match — the whole key linking a red
-# to its green — would never hold again.
 _ledger_state=""
 _ledger_last_state() {
     _ledger_state=""
+    _ledger_mode=""; _ledger_row=0
+    _ledger_argv=""; _ledger_cwd=""; _ledger_expect_exit=""; _ledger_expect_text=""
     [ -f "$LEDGER" ] || return 0
-    while IFS='	' read -r _ld _ls _lc _lcmd _lclaim _lcommit || [ -n "$_lclaim" ]; do
+    _row=0
+    while IFS='	' read -r _ld _ls _lc _lcmd _lclaim _lcommit _lm _la _lw _le _lt || [ -n "$_lclaim" ]; do
+        _row=$((_row + 1))
         # `if/fi`, not `&&`. If the last journal line is not about this
         # claim, `&&` leaves status 1: it becomes the status of the loop,
         # then of the function, and `set -e` kills the caller. Caught on a
         # live run - `log` printed the journal and exited one, without a word
         # about what was open.
-        if [ "$_lclaim" = "$1" ]; then _ledger_state=$_ls; fi
+        if [ "$_lclaim" = "$1" ]; then
+            _ledger_state=$_ls; _ledger_mode=$_lm; _ledger_row=$_row
+            _ledger_argv=$_la; _ledger_cwd=$_lw; _ledger_expect_exit=$_le; _ledger_expect_text=$_lt
+        fi
     done < "$LEDGER"
     return 0
 }
@@ -1055,6 +1123,86 @@ _open_claims() {
     return 0
 }
 
+_run_ledger_command() {
+    printf 'redfirst %s: %s\n' "$want" "$claim"
+    printf 'Running: %s\n' "$*"
+    today=$(date +%Y-%m-%d)
+    at=$(_code_at)
+    set +e
+    ( "$@" ) > "$TMP/rg" 2>&1
+    rc=$?
+    set -e
+    printf 'Exit code: %s. Last lines of output:\n' "$rc"
+    tail -n 6 "$TMP/rg" | sed 's/^/  /'
+}
+
+_strict_red_green() {
+    case $claim in
+        *'
+'*) die 'a strict claim must be on one line' ;;
+    esac
+    if [ "$want" = red ]; then
+        [ "${1:-}" = --expect-exit ] && [ "${3:-}" = --expect-text ] && [ "$#" -ge 4 ] ||
+            die 'strict red needs --expect-exit <1-125> --expect-text <literal>'
+        expected=$2; symptom=$4
+        shift 4
+        case $expected in
+            [1-9]|[1-9][0-9]|1[01][0-9]|12[0-5]) ;;
+            *) die 'the expected exit code must be between 1 and 125' ;;
+        esac
+        case $symptom in
+            ''|*'
+'*) die 'the expected text must be a nonempty fragment of one line' ;;
+        esac
+    fi
+    [ "${1:-}" = -- ] || die 'after the strict options you need -- and the command'
+    shift
+    [ "$#" -ge 1 ] || die 'no command given after --'
+    argv=$(printf '%s\000' "$@" | _ledger_encode)
+    cwd=$(pwd -P) || die 'could not identify the working directory'
+    cwd_key=$(printf '%s' "$cwd" | _ledger_encode)
+    display=$(_ledger_display_args "$@")
+
+    _ledger_last_state "$claim"
+    row=$_ledger_row
+    if [ "$want" = red ]; then
+        [ "$_ledger_state" != red ] || die 'a red is already open with this wording'
+        symptom_key=$(printf '%s' "$symptom" | _ledger_encode)
+    else
+        [ "$_ledger_state" = red ] && [ "$_ledger_mode" = strict-v1 ] ||
+            die 'no strict red with this wording is open'
+        [ "$cwd_key" = "$_ledger_cwd" ] || die 'strict check has a different working directory'
+        if ! _broken strict-argv; then
+            [ "$argv" = "$_ledger_argv" ] || die 'strict check has a different command or arguments'
+        fi
+        expected=$_ledger_expect_exit; symptom_key=$_ledger_expect_text
+        symptom=$(_ledger_decode "$symptom_key")
+    fi
+
+    _run_ledger_command "$@"
+    if [ "$want" = red ] || [ "$rc" != 0 ]; then
+        if [ "$rc" != "$expected" ] || ! grep -Fq -e "$symptom" "$TMP/rg"; then
+            die 'strict check could not be confirmed: the expected exit and output were not both observed'
+        fi
+        if [ "$want" = green ]; then
+            printf 'Still red: the expected failure persists.\n'
+            exit 1
+        fi
+    fi
+
+    _ledger_lock
+    _ledger_last_state "$claim"
+    [ "$_ledger_row" = "$row" ] || die 'the journal changed for this claim during the check'
+    _ledger_append "$today" "$want" "$rc" "$display" "$claim" "$at" strict-v1 \
+        "$argv" "$cwd_key" "$expected" "$symptom_key"
+    if [ "$want" = red ]; then
+        printf 'Recorded RED (strict). Repeat the same command with green --strict.\n'
+    else
+        printf 'Recorded GREEN (strict). The same check now passes.\n'
+    fi
+    exit 0
+}
+
 _red_green() {
     want=$1; shift
     [ $# -ge 1 ] || die "usage: redfirst $want \"<what you are checking>\" -- <command>"
@@ -1063,21 +1211,20 @@ _red_green() {
     case $claim in
         *'	'*) die 'no tabs in the claim: a tab separates journal fields' ;;
     esac
+    if [ "${1:-}" = --strict ]; then
+        shift
+        _strict_red_green "$@"
+    fi
     [ "${1:-}" = "--" ] || die "after the claim you need -- and the command that checks it"
     shift
     [ $# -ge 1 ] || die 'no command given after --'
 
-    printf 'redfirst %s: %s\n' "$want" "$claim"
-    printf 'Running: %s\n' "$*"
-    set +e
-    "$@" > "$TMP/rg" 2>&1
-    rc=$?
-    set -e
-    printf 'Exit code: %s. Last lines of output:\n' "$rc"
-    tail -n 6 "$TMP/rg" | sed 's/^/  /'
-
-    today=$(date +%Y-%m-%d)
-    at=$(_code_at)
+    _ledger_last_state "$claim"
+    [ "$_ledger_state:$_ledger_mode" != red:strict-v1 ] || die 'this claim has an open strict red'
+    _run_ledger_command "$@"
+    _ledger_lock
+    _ledger_last_state "$claim"
+    [ "$_ledger_state:$_ledger_mode" != red:strict-v1 ] || die 'this claim has an open strict red'
     if [ "$want" = "red" ]; then
         if [ "$rc" = "0" ]; then
             printf 'REFUSED: the command succeeded, and you declared it red.\n'
@@ -1089,8 +1236,7 @@ _red_green() {
         exit 0
     fi
 
-    _ledger_last_state "$claim"
-    # Break point: accept a green with no red before it. This is exactly the
+    # Break point: accept a green with no red before it. This is exactly
     # rule the tool is named after, and the suite must be able to notice it
     # going missing.
     _broken redgreen && _ledger_state=red
@@ -1137,8 +1283,11 @@ cmd_drop() {
     [ -n "$reason" ] || die 'no reason given - a withdrawal without one is a silent deletion by another door'
     case $reason in
         *'	'*) die 'no tabs in the reason: a tab separates journal fields' ;;
+        *'
+'*) die 'the withdrawal reason must be on one line' ;;
     esac
 
+    _ledger_lock
     _ledger_last_state "$claim"
     if [ "$_ledger_state" != "red" ]; then
         printf 'REFUSED: no open red with this wording is in the journal.\n'
@@ -1168,7 +1317,7 @@ cmd_log() {
         exit 2
     fi
     printf 'redfirst: check journal (%s)\n\n' "$LEDGER"
-    while IFS='	' read -r d s c cmd claim at || [ -n "$claim" ]; do
+    while IFS='	' read -r d s c cmd claim at mode argv cwd_key expected symptom_key || [ -n "$claim" ]; do
         [ -n "$claim" ] || continue
         # Entries written before the commit field existed do not carry one, and
         # they are shown as they are. Rewriting a journal after the fact is the
@@ -1185,6 +1334,12 @@ cmd_log() {
             *)    printf '  %s  %-6s exit %-3s %s\n' "$d" "$s" "$c" "$claim" ;;
         esac
         printf '              %-14s %s\n' "$at" "$cmd"
+        if [ "$mode" = strict-v1 ]; then
+            printf '              strict. Working directory: %s\n' "$(_ledger_decode "$cwd_key")"
+            printf '              Expected exit %s, output containing: %s\n' "$expected" "$(_ledger_decode "$symptom_key")"
+        elif [ "$s" != drop ]; then
+            printf '              Legacy record: command not compared.\n'
+        fi
     done < "$LEDGER"
     printf '\n'
     open=$(_open_claims)
@@ -1624,6 +1779,8 @@ redfirst - deterministic checkpoints for AI-assisted development.
   redfirst changed [<ref>]      what appeared and disappeared - where to start
   redfirst red "<what>" -- <cmd>   run it and record that the check FAILS
   redfirst green "<what>" -- <cmd> run it and record the move to green
+  redfirst red "<what>" --strict --expect-exit <1-125> --expect-text "<literal>" -- <cmd>
+  redfirst green "<what>" --strict -- <same command and arguments>
   redfirst drop "<what>" -- <why>  withdraw an entry, with the reason recorded
   redfirst log                  journal: what was shown red, what is closed
   redfirst due [--quiet]        overdue restore checks
@@ -1635,6 +1792,7 @@ redfirst - deterministic checkpoints for AI-assisted development.
 
 Exit codes: 0 clean, 1 something to look at, 2 could not check.
 Exit 2 never means "all fine".
+Strict red and green return 0 when recorded. Green returns 1 if the expected failure persists.
 EOF
 }
 
